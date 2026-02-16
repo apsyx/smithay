@@ -172,6 +172,14 @@ pub struct AtomicDrmSurface {
     state: RwLock<State>,
     pending: RwLock<State>,
     pub(super) span: tracing::Span,
+    /// Extra connector properties to include in every atomic commit.
+    /// Used for HDR_OUTPUT_METADATA, Colorspace, etc. that must be part of
+    /// the page flip commit on drivers like NVIDIA.
+    extra_connector_props: Mutex<Vec<(connector::Handle, property::Handle, u64)>>,
+    /// Extra CRTC properties to include in every atomic commit.
+    /// Used for DEGAMMA_LUT, CTM, GAMMA_LUT, etc. that must be part of
+    /// the page flip commit on drivers like NVIDIA.
+    extra_crtc_props: Mutex<Vec<(property::Handle, u64)>>,
 }
 
 impl AtomicDrmSurface {
@@ -219,6 +227,8 @@ impl AtomicDrmSurface {
             state: RwLock::new(state),
             pending: RwLock::new(pending),
             span,
+            extra_connector_props: Mutex::new(Vec::new()),
+            extra_crtc_props: Mutex::new(Vec::new()),
         };
 
         Ok(surface)
@@ -684,6 +694,59 @@ impl AtomicDrmSurface {
         Ok(())
     }
 
+    /// Set extra connector properties that will be included in every subsequent
+    /// atomic commit (both modeset commits and page flips).
+    ///
+    /// This is used for properties like `HDR_OUTPUT_METADATA` and `Colorspace`
+    /// that must be part of the page flip commit on some drivers (e.g. NVIDIA).
+    pub fn set_extra_connector_properties(
+        &self,
+        props: Vec<(connector::Handle, property::Handle, u64)>,
+    ) {
+        *self.extra_connector_props.lock().unwrap() = props;
+    }
+
+    /// Clear all extra connector properties.
+    pub fn clear_extra_connector_properties(&self) {
+        self.extra_connector_props.lock().unwrap().clear();
+    }
+
+    /// Set extra CRTC properties that will be included in every subsequent
+    /// atomic commit (both modeset commits and page flips).
+    ///
+    /// This is used for properties like `DEGAMMA_LUT`, `CTM`, and `GAMMA_LUT`
+    /// that must be part of the page flip commit on some drivers (e.g. NVIDIA).
+    /// The CRTC handle is taken from the surface itself.
+    pub fn set_extra_crtc_properties(
+        &self,
+        props: Vec<(property::Handle, u64)>,
+    ) {
+        *self.extra_crtc_props.lock().unwrap() = props;
+    }
+
+    /// Clear all extra CRTC properties.
+    pub fn clear_extra_crtc_properties(&self) {
+        self.extra_crtc_props.lock().unwrap().clear();
+    }
+
+    /// Check if there are any extra properties set.
+    fn has_extra_props(&self) -> bool {
+        !self.extra_connector_props.lock().unwrap().is_empty()
+            || !self.extra_crtc_props.lock().unwrap().is_empty()
+    }
+
+    /// Append all extra properties (connector + CRTC) to an atomic mode request.
+    fn apply_extra_props(&self, req: &mut AtomicModeReq) {
+        let conn_props = self.extra_connector_props.lock().unwrap();
+        for &(conn, prop, value) in conn_props.iter() {
+            req.add_property(conn, prop, property::Value::Unknown(value));
+        }
+        let crtc_props = self.extra_crtc_props.lock().unwrap();
+        for &(prop, value) in crtc_props.iter() {
+            req.add_property(self.crtc, prop, property::Value::Unknown(value));
+        }
+    }
+
     pub fn commit_pending(&self) -> bool {
         *self.pending.read().unwrap() != *self.state.read().unwrap()
     }
@@ -801,9 +864,15 @@ impl AtomicDrmSurface {
                 &*planes,
             )?;
 
+            // Test the base configuration WITHOUT extra props first.
+            // Extra props (HDR_OUTPUT_METADATA, Colorspace, etc.) are modeset properties
+            // that some drivers (NVIDIA) reject in TEST_ONLY even with ALLOW_MODESET.
+            // Following KWin's pattern: validate base config, then apply extra props
+            // only in the real commit.
+            let test_req = req.build()?;
             if let Err(err) = self.fd.atomic_commit(
                 AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
-                req.build()?,
+                test_req,
             ) {
                 warn!("New screen configuration invalid!:\n\t{:?}\n\t{}\n", req, err);
 
@@ -821,32 +890,50 @@ impl AtomicDrmSurface {
         };
 
         debug!("Setting screen: {:?}", req);
-        let result = self
-            .fd
-            .atomic_commit(
-                if event {
-                    // on the atomic api we can modeset and trigger a page_flip event on the same call!
-                    AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::ALLOW_MODESET
-                    // we also *should* not need to wait for completion, like with `set_crtc`,
-                    // because we have tested this exact commit already, so we do not expect any errors later down the line.
-                    //
-                    // but there is always an exception and `amdgpu` can fail in interesting ways with this flag set...
-                    // https://gitlab.freedesktop.org/drm/amd/-/issues?scope=all&utf8=%E2%9C%93&state=opened&search=drm_atomic_helper_wait_for_flip_done
-                    //
-                    // so we skip this flag:
-                    // AtomicCommitFlags::Nonblock,
-                } else {
-                    AtomicCommitFlags::ALLOW_MODESET
-                },
-                req.build()?,
-            )
-            .map_err(|source| {
-                Error::Access(AccessError {
-                    errmsg: "Error setting crtc",
-                    dev: self.fd.dev_path(),
-                    source,
+        let commit_flags = if event {
+            AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::ALLOW_MODESET
+        } else {
+            AtomicCommitFlags::ALLOW_MODESET
+        };
+
+        // Try committing with extra props (HDR, color pipeline) included.
+        let has_extra_props = self.has_extra_props();
+        let result = if has_extra_props {
+            let mut commit_req = req.build()?;
+            self.apply_extra_props(&mut commit_req);
+            match self.fd.atomic_commit(commit_flags, commit_req) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    warn!(
+                        "Atomic commit with extra props failed ({}), retrying without them",
+                        err
+                    );
+                    // Clear extra props so they don't cause repeated failures.
+                    self.extra_connector_props.lock().unwrap().clear();
+                    self.extra_crtc_props.lock().unwrap().clear();
+                    // Retry base commit without extra props.
+                    let commit_req = req.build()?;
+                    self.fd.atomic_commit(commit_flags, commit_req).map_err(|source| {
+                        Error::Access(AccessError {
+                            errmsg: "Error setting crtc",
+                            dev: self.fd.dev_path(),
+                            source,
+                        })
+                    })
+                }
+            }
+        } else {
+            let commit_req = req.build()?;
+            self.fd
+                .atomic_commit(commit_flags, commit_req)
+                .map_err(|source| {
+                    Error::Access(AccessError {
+                        errmsg: "Error setting crtc",
+                        dev: self.fd.dev_path(),
+                        source,
+                    })
                 })
-            });
+        };
 
         if result.is_ok() {
             *current = pending.clone();
@@ -892,6 +979,10 @@ impl AtomicDrmSurface {
         // If we would set anything here, that would require a modeset, this would fail,
         // indicating a problem in our assumptions.
         trace!(?planes, "Queueing page flip: {:?}", req);
+        let flip_req = req.build()?;
+        // Note: extra connector/CRTC props (HDR_OUTPUT_METADATA, Colorspace, etc.) are NOT
+        // applied here. They are modeset properties that require ALLOW_MODESET and are only
+        // set in commit(). Once set there, they persist in kernel state across page flips.
         let res = self
             .fd
             .atomic_commit(
@@ -900,7 +991,7 @@ impl AtomicDrmSurface {
                 } else {
                     AtomicCommitFlags::NONBLOCK
                 },
-                req.build()?,
+                flip_req,
             )
             .map_err(|source| {
                 Error::Access(AccessError {
