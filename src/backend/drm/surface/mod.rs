@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use drm::Device as BasicDevice;
-use drm::control::{Device as ControlDevice, Mode, connector, crtc, framebuffer, plane};
+use drm::control::{Device as ControlDevice, Mode, connector, crtc, framebuffer, plane, property};
 
 use libc::dev_t;
 
@@ -498,6 +498,52 @@ impl DrmSurface {
         match &*self.internal {
             DrmSurfaceInternal::Atomic(surf) => surf.clear(),
             DrmSurfaceInternal::Legacy(surf) => surf.clear(),
+        }
+    }
+
+    /// Set extra connector properties that will be included in every subsequent
+    /// atomic commit (both modeset commits and page flips).
+    ///
+    /// This is used for properties like `HDR_OUTPUT_METADATA` and `Colorspace`
+    /// that must be part of the page flip commit on some drivers (e.g. NVIDIA).
+    ///
+    /// On legacy surfaces, this is a no-op (use `set_property` directly instead).
+    pub fn set_extra_connector_properties(
+        &self,
+        props: Vec<(connector::Handle, property::Handle, u64)>,
+    ) {
+        if let DrmSurfaceInternal::Atomic(surf) = &*self.internal {
+            surf.set_extra_connector_properties(props);
+        }
+    }
+
+    /// Clear all extra connector properties.
+    pub fn clear_extra_connector_properties(&self) {
+        if let DrmSurfaceInternal::Atomic(surf) = &*self.internal {
+            surf.clear_extra_connector_properties();
+        }
+    }
+
+    /// Set extra CRTC properties that will be included in every subsequent
+    /// atomic commit (both modeset commits and page flips).
+    ///
+    /// This is used for properties like `DEGAMMA_LUT`, `CTM`, and `GAMMA_LUT`
+    /// that must be part of the page flip commit on some drivers (e.g. NVIDIA).
+    ///
+    /// On legacy surfaces, this is a no-op.
+    pub fn set_extra_crtc_properties(
+        &self,
+        props: Vec<(property::Handle, u64)>,
+    ) {
+        if let DrmSurfaceInternal::Atomic(surf) = &*self.internal {
+            surf.set_extra_crtc_properties(props);
+        }
+    }
+
+    /// Clear all extra CRTC properties.
+    pub fn clear_extra_crtc_properties(&self) {
+        if let DrmSurfaceInternal::Atomic(surf) = &*self.internal {
+            surf.clear_extra_crtc_properties();
         }
     }
 }
